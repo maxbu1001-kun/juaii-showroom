@@ -6,15 +6,29 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type { RefObject } from 'react'
 import {
   Box3,
+  Color,
+  CubeReflectionMapping,
+  CubeTexture,
+  DataTexture,
   DoubleSide,
+  FrontSide,
   LinearToneMapping,
+  MeshBasicMaterial,
   MeshPhysicalMaterial,
   MeshStandardMaterial,
+  PCFSoftShadowMap,
+  SRGBColorSpace,
   Vector3,
 } from 'three'
-import type { DirectionalLight, Group, Mesh, Object3D, WebGLRenderer } from 'three'
+import type { DirectionalLight, Group, Material, Mesh, Object3D, WebGLRenderer } from 'three'
 import { PARTS } from '../copy'
 import type { Lang, Pair, PartId, Sku, Zone } from '../copy'
+import { Hall } from './Hall'
+import { HallLights } from './HallLights'
+import { cardMounts, closeupGoal, guidePost, plinths, SCREEN_D, SCREEN_W, screenCamera, screenMount } from './plan'
+import type { RoomId, WalkPose } from './plan'
+import { PlanView, Walker } from './Walker'
+import type { MovePad } from './Walker'
 import {
   getBrushedMap,
   makeFactPanel,
@@ -41,6 +55,13 @@ export type ShowroomProps = {
   onGuide: () => void
   onPickPart: (part: PartId) => void
   onRimOrbitDone: () => void
+  mode: 'walk' | 'plan' | 'closeup'
+  spawn: { serial: number; pose: WalkPose }
+  padRef: RefObject<MovePad>
+  lightRoom: RoomId
+  approach: { j03: boolean; j02: boolean }
+  onPose: (pose: WalkPose & { room: RoomId }) => void
+  onPickRoom: (room: RoomId) => void
 }
 
 /** Human-scale room. 1 unit = 1 meter. Inner faces meet at x0/z0; the front plane is open. */
@@ -56,14 +77,188 @@ const ROOM = {
 }
 
 const PLINTH_H = 0.08
+const RIM_ENV_INTENSITY = 0.55
+const RIM_ENV_J03 = 0.7
+const ENV_BOX_MIN = new Vector3(1.0, 0.0, -6.9)
+const ENV_BOX_MAX = new Vector3(7.5, 1.8, -5.32)
+const STRIP_CENTER = 0.36
+const STRIP_RIM = 0.6
+const STRIP_HIGH = 0.9
+const STRIP_SIGMA = 0.028
+const RIM_SIGMA = 0.22
+const HIGH_SIGMA = 0.05
+const BOX_FN = `
+uniform vec3 envBoxMin;
+uniform vec3 envBoxMax;
+uniform vec3 stripColor;
+uniform float stripCenter;
+uniform float stripRim;
+uniform float stripHigh;
+uniform float stripSigma;
+uniform float rimSigma;
+uniform float highSigma;
+uniform float stripGain;
+uniform float rimGain;
+uniform float highGain;
+uniform float diffuseGain;
+float stripBand;
+vec3 boxProject(vec3 direction, vec3 position) {
+	vec3 dir = normalize(direction);
+	vec3 tMax = (envBoxMax - position) / dir;
+	vec3 tMin = (envBoxMin - position) / dir;
+	vec3 tmax = max(tMin, tMax);
+	float dist = min(min(tmax.x, tmax.y), tmax.z);
+	vec3 hit = position + dir * dist;
+	float onWall = dist > 0.0 && dist + 0.0001 < tmax.y ? 1.0 : 0.0;
+	float along = (hit.y - stripCenter) / max(stripSigma, 0.0001);
+	float rim = (hit.y - stripRim) / max(rimSigma, 0.0001);
+	float high = (hit.y - stripHigh) / max(highSigma, 0.0001);
+	float panel = exp(-along * along);
+	float rimBand = exp(-rim * rim);
+	float highBand = exp(-high * high);
+	stripBand = onWall * max(panel, max(rimBand, highBand));
+	return onWall * stripColor * (panel * stripGain + rimBand * rimGain + highBand * highGain);
+}
+`
+const BOX_CHUNK = `#ifdef USE_ENVMAP
+varying vec3 vWorldPosition;
+${BOX_FN}
+	vec3 getIBLIrradiance( const in vec3 normal ) {
+		#ifdef ENVMAP_TYPE_PMREM
+			vec3 worldNormal = transformNormalByInverseViewMatrix( normal, viewMatrix );
+			vec4 envMapColor = textureLod( envMap, envMapRotation * worldNormal, ENVMAP_MAX_LOD );
+			return PI * envMapColor.rgb * envMapIntensity * diffuseGain;
+		#else
+			return vec3( 0.0 );
+		#endif
+	}
+	vec3 getIBLRadiance( const in vec3 viewDir, const in vec3 normal, const in float roughness ) {
+		#ifdef ENVMAP_TYPE_PMREM
+			vec3 reflectVec = reflect( - viewDir, normal );
+			reflectVec = normalize( mix( reflectVec, normal, pow4( roughness ) ) );
+			reflectVec = transformDirectionByInverseViewMatrix( reflectVec, viewMatrix );
+			vec4 envMapColor = textureLod( envMap, envMapRotation * reflectVec, roughnessToMip( roughness ) );
+			return envMapColor.rgb * envMapIntensity + boxProject( reflectVec, vWorldPosition );
+		#else
+			return vec3( 0.0 );
+		#endif
+	}
+	#ifdef USE_ANISOTROPY
+		vec3 getIBLAnisotropyRadiance( const in vec3 viewDir, const in vec3 normal, const in float roughness, const in vec3 bitangent, const in float anisotropy ) {
+			#ifdef ENVMAP_TYPE_PMREM
+				vec3 bentNormal = cross( bitangent, viewDir );
+				bentNormal = normalize( cross( bentNormal, bitangent ) );
+				bentNormal = normalize( mix( bentNormal, normal, pow2( pow2( 1.0 - anisotropy * ( 1.0 - roughness ) ) ) ) );
+				return getIBLRadiance( viewDir, bentNormal, roughness );
+			#else
+				return vec3( 0.0 );
+			#endif
+		}
+	#endif
+#endif`
+type ShaderPatch = { uniforms: Record<string, { value: Vector3 | number }>; vertexShader: string; fragmentShader: string }
+function attachBoxProjection(gain: number, tint: Vector3, diffuse = 1, lift = 0, rimGain = 0, highGain = 0) {
+  return (shader: ShaderPatch) => {
+    shader.uniforms.envBoxMin = { value: ENV_BOX_MIN }
+    shader.uniforms.envBoxMax = { value: ENV_BOX_MAX }
+    shader.uniforms.stripColor = { value: tint }
+    shader.uniforms.stripCenter = { value: STRIP_CENTER }
+    shader.uniforms.stripRim = { value: STRIP_RIM }
+    shader.uniforms.stripSigma = { value: STRIP_SIGMA }
+    shader.uniforms.rimSigma = { value: RIM_SIGMA }
+    shader.uniforms.highSigma = { value: HIGH_SIGMA }
+    shader.uniforms.stripHigh = { value: STRIP_HIGH }
+    shader.uniforms.stripGain = { value: gain }
+    shader.uniforms.rimGain = { value: rimGain }
+    shader.uniforms.highGain = { value: highGain }
+    shader.uniforms.diffuseGain = { value: diffuse }
+    shader.vertexShader = 'varying vec3 vWorldPosition;\n' + shader.vertexShader.replace(
+      '#include <worldpos_vertex>',
+      '#include <worldpos_vertex>\n\tvWorldPosition = worldPosition.xyz;',
+    )
+    shader.fragmentShader = shader.fragmentShader.replace('#include <envmap_physical_pars_fragment>', BOX_CHUNK)
+    if (lift > 0) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <opaque_fragment>',
+        `gl_FragColor = vec4(outgoingLight + vec3(${lift.toFixed(4)}) * (1.0 - clamp(stripBand, 0.0, 1.0)), diffuseColor.a);`,
+      )
+    }
+  }
+}
+const attachJ02Body = attachBoxProjection(0, new Vector3(1, 1, 1))
+const attachJ02Strip = attachBoxProjection(2.15, new Vector3(0.72, 0.78, 0.86))
+const attachJ03Strip = attachBoxProjection(0, new Vector3(0.9, 0.89, 0.86), 1, 0, 1.5, 1.58)
+
+function makeRimEnv(rgb: [number, number, number]): CubeTexture {
+  const size = 32
+  const faces = [0, 1, 2, 3, 4, 5].map(() => {
+    const canvas = document.createElement('canvas')
+    canvas.width = size
+    canvas.height = size
+    const g = canvas.getContext('2d')
+    if (!g) return canvas
+    g.fillStyle = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`
+    g.fillRect(0, 0, size, size)
+    return canvas
+  })
+  const cube = new CubeTexture(faces)
+  cube.colorSpace = SRGBColorSpace
+  cube.mapping = CubeReflectionMapping
+  cube.needsUpdate = true
+  return cube
+}
+
+let rimEnvJ02: CubeTexture | null = null
+let rimEnvJ03: CubeTexture | null = null
+function j02EnvMap(): CubeTexture {
+  rimEnvJ02 ??= makeRimEnv([104, 98, 90])
+  return rimEnvJ02
+}
+function j03EnvMap(): CubeTexture {
+  if (!rimEnvJ03) {
+    const size = 32
+    const face = (rgb: [number, number, number]) => {
+      const canvas = document.createElement('canvas')
+      canvas.width = size
+      canvas.height = size
+      const g = canvas.getContext('2d')
+      if (!g) return canvas
+      g.fillStyle = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`
+      g.fillRect(0, 0, size, size)
+      return canvas
+    }
+    const grey = face([160, 156, 148])
+    rimEnvJ03 = new CubeTexture([grey, grey, grey, grey, grey, grey])
+    rimEnvJ03.colorSpace = SRGBColorSpace
+    rimEnvJ03.mapping = CubeReflectionMapping
+    rimEnvJ03.needsUpdate = true
+  }
+  return rimEnvJ03
+}
+
+function makeDecalMap(): DataTexture {
+  const size = 128
+  const data = new Uint8Array(size * size * 4)
+  const half = (size - 1) / 2
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const r = Math.hypot(x - half, y - half) / half
+      const alpha = r < 0.5 ? 0.68 : r < 1 ? 0.68 * (1 - (r - 0.5) / 0.5) ** 2 : 0
+      const i = (y * size + x) * 4
+      data[i] = 12
+      data[i + 1] = 11
+      data[i + 2] = 10
+      data[i + 3] = Math.round(Math.max(0, Math.min(1, alpha)) * 255)
+    }
+  }
+  const tex = new DataTexture(data, size, size)
+  tex.colorSpace = SRGBColorSpace
+  tex.needsUpdate = true
+  return tex
+}
 const PLINTH_S = 0.46
-const J03 = { x: 1.92, z: 2.18 }
-const J02 = { x: 4.48, z: 2.18 }
-const GUIDE = { x: 3.2, z: 2.85 }
 const POST_H = 0.62
-const SCREEN_W = 1.68
-const SCREEN_H = (1.68 * 9) / 16
-const SCREEN_D = 0.05
+const SCREEN_H = (SCREEN_W * 9) / 16
 const POSE_X = [-0.36, -0.74, -1.12] as const
 
 const CAM_BOX = {
@@ -92,12 +287,8 @@ function clampInto(p: Vector3): void {
 }
 
 function cameraGoal(zone: Zone, sku: Sku | null): Goal {
-  if (zone === 'closeup') {
-    if (sku === 'J02-01') {
-      return { pos: [4.55, 0.55, 2.9], target: [4.48, 0.4, 2.15] }
-    }
-    return { pos: [1.92, 0.28, 2.64], target: [1.92, 0.18, 2.12] }
-  }
+  if (zone === 'closeup') return closeupGoal(sku ?? 'J03-01')
+  if (zone === 'screen') return screenCamera()
   switch (zone) {
     case 'j03':
       return { pos: [2.35, 1.12, 4.2], target: [1.35, 0.65, 1.25] }
@@ -107,8 +298,6 @@ function cameraGoal(zone: Zone, sku: Sku | null): Goal {
       return { pos: [3.2, 1.5, 4.48], target: [3.2, 1.32, 0.12] }
     case 'guide':
       return { pos: [3.2, 1.57, 4.95], target: [3.2, 0.95, 1.2] }
-    case 'screen':
-      return { pos: [2.55, 1.42, 3.05], target: [0.12, 1.28, 1.62] }
     default:
       return { pos: [4.7, 1.5, 5.1], target: [3.4, 1.0, 1.05] }
   }
@@ -349,7 +538,7 @@ function CameraRig({
   return <CameraControls ref={controlsRef} makeDefault dollyToCursor={false} />
 }
 
-function Confine({
+export function Confine({
   controlsRef,
 }: {
   controlsRef: RefObject<CameraControlsImpl | null>
@@ -547,6 +736,7 @@ function Tray({
   onOpen,
   onPickPart,
   onRimOrbitDone,
+  approach,
 }: {
   selected: boolean
   closeup: boolean
@@ -558,21 +748,25 @@ function Tray({
   onOpen: () => void
   onPickPart: (part: PartId) => void
   onRimOrbitDone: () => void
+  approach: boolean
 }) {
   const map = useMemo(() => getBrushedMap(), [])
-  const trayMat = useMemo(
-    () =>
-      new MeshPhysicalMaterial({
-        map,
-        color: '#d5d9dd',
-        metalness: 0.48,
-        roughness: 0.34,
-        anisotropy: 0.85,
-        anisotropyRotation: Math.PI / 2,
-        side: DoubleSide,
-      }),
-    [map],
-  )
+  const trayMat = useMemo(() => {
+    const mat = new MeshPhysicalMaterial({
+      map,
+      color: '#d5d9dd',
+      metalness: 0.48,
+      roughness: 0.34,
+      anisotropy: 1,
+      anisotropyRotation: 0,
+      side: DoubleSide,
+      envMap: j03EnvMap(),
+      envMapIntensity: RIM_ENV_J03,
+    })
+    mat.onBeforeCompile = attachJ03Strip
+    mat.customProgramCacheKey = () => 'boxproj22'
+    return mat
+  }, [map])
   useEffect(() => () => trayMat.dispose(), [trayMat])
   const spin = useRef<Group>(null)
   const spinning = useRef(false)
@@ -666,7 +860,7 @@ function Tray({
               </group>
             )
           })
-        : (
+        : approach ? (
           <group position={[0, 0.05, 0]}>
             <OutlineHotspot
               radius={0.032}
@@ -676,7 +870,7 @@ function Tray({
               epoch={epoch}
             />
           </group>
-        )}
+        ) : null}
     </group>
   )
 }
@@ -729,6 +923,7 @@ function Stand({
   pose,
   onOpen,
   onPickPart,
+  approach,
 }: {
   selected: boolean
   closeup: boolean
@@ -739,6 +934,7 @@ function Stand({
   pose: 0 | 1 | 2
   onOpen: () => void
   onPickPart: (part: PartId) => void
+  approach: boolean
 }) {
   const pivot = useRef<Group>(null)
   const tilt = useRef<number>(POSE_X[0])
@@ -752,13 +948,25 @@ function Stand({
     else tilt.current += (goal - tilt.current) * (1 - Math.exp(-3.4 * delta))
     if (pivot.current) pivot.current.rotation.x = tilt.current
   })
-  const metal = { color: '#c8c2b8', metalness: 0.42, roughness: 0.34 }
-  const pole = { color: '#b7b1a6', metalness: 0.46, roughness: 0.3 }
+  const reflect = {
+    envMap: j02EnvMap(),
+    envMapIntensity: RIM_ENV_INTENSITY,
+    onBeforeCompile: attachJ02Body,
+    customProgramCacheKey: () => 'boxproj10',
+  }
+  const metal = { color: '#c8c2b8', metalness: 0.42, roughness: 0.34, ...reflect }
+  const pole = { color: '#b7b1a6', metalness: 0.46, roughness: 0.3, ...reflect }
   const clampEmissive = clampNotes ? '#5e5a55' : '#000000'
   const clampIntensity = clampNotes ? 0.28 : 0
 
   return (
     <group
+      userData={{ measure: 'J02' }}
+      ref={(node) => {
+        node?.traverse((child) => {
+          if ((child as Mesh).isMesh) child.castShadow = true
+        })
+      }}
       onClick={(event) => {
         if (closeup) return
         event.stopPropagation()
@@ -783,7 +991,7 @@ function Stand({
           </mesh>
           <mesh position={[x, 0.16, 0]} rotation={[Math.PI / 2, 0, 0]}>
             <torusGeometry args={[0.012, 0.0026, 8, 18]} />
-            <meshStandardMaterial color="#9a948c" metalness={0.4} roughness={0.34} />
+            <meshStandardMaterial color="#9a948c" metalness={0.4} roughness={0.34} {...reflect} />
           </mesh>
         </group>
       ))}
@@ -793,15 +1001,24 @@ function Stand({
           {...(closeup ? pickHandlers(() => onPickPart('j02-hinge')) : {})}
         >
           <cylinderGeometry args={[0.012, 0.012, 0.22, 16]} />
-          <meshStandardMaterial color="#8f8a83" metalness={0.48} roughness={0.28} />
+          <meshStandardMaterial color="#8f8a83" metalness={0.48} roughness={0.28} {...reflect} />
         </mesh>
         <group ref={pivot}>
           <mesh
             position={[0, -0.09, 0]}
+            castShadow
+            userData={{ measure: 'J02F' }}
             {...(closeup ? pickHandlers(() => onPickPart('j02-hinge')) : {})}
           >
             <boxGeometry args={[0.11, 0.18, 0.006]} />
-            <meshStandardMaterial color="#d2ccc3" metalness={0.36} roughness={0.36} />
+            <meshStandardMaterial
+              color="#d2ccc3"
+              metalness={0.36}
+              roughness={0.36}
+              {...reflect}
+              onBeforeCompile={attachJ02Strip}
+              customProgramCacheKey={() => 'boxproj-j02b'}
+            />
           </mesh>
           <group position={[0, -0.172, 0.01]}>
             <mesh {...(closeup ? pickHandlers(() => onPickPart('j02-clamp')) : {})}>
@@ -810,6 +1027,7 @@ function Stand({
                 color="#6e6a62"
                 metalness={0.4}
                 roughness={0.34}
+                {...reflect}
                 emissive={clampEmissive}
                 emissiveIntensity={clampIntensity}
               />
@@ -823,6 +1041,7 @@ function Stand({
                 color="#5e5a55"
                 metalness={0.38}
                 roughness={0.34}
+                {...reflect}
                 emissive={clampEmissive}
                 emissiveIntensity={clampIntensity}
               />
@@ -837,6 +1056,7 @@ function Stand({
                 color="#4e4a45"
                 metalness={0.38}
                 roughness={0.34}
+                {...reflect}
                 emissive={clampEmissive}
                 emissiveIntensity={clampIntensity}
               />
@@ -902,7 +1122,7 @@ function Stand({
             />
           </group>
         </>
-      ) : (
+      ) : approach ? (
         <group position={[0, 0.18, 0.04]}>
           <mesh {...pickHandlers(onOpen)}>
             <boxGeometry args={[0.36, 0.46, 0.32]} />
@@ -919,7 +1139,7 @@ function Stand({
             />
           </group>
         </group>
-      )}
+      ) : null}
     </group>
   )
 }
@@ -930,6 +1150,7 @@ function FactCard({
   epoch,
   selected,
   position,
+  rotation = [0, 0, 0],
   onOpen,
 }: {
   sku: Sku
@@ -937,6 +1158,7 @@ function FactCard({
   epoch: number
   selected: boolean
   position: [number, number, number]
+  rotation?: [number, number, number]
   onOpen: () => void
 }) {
   const image = usePanel(
@@ -948,7 +1170,7 @@ function FactCard({
   const w = 1.16
   const h = Math.min(2.12, w / image.aspect)
   return (
-    <group position={position}>
+    <group position={position} rotation={rotation}>
       <RectOutline
         w={w}
         h={h}
@@ -985,6 +1207,7 @@ function ScreenPanel({
   lang: Lang
   epoch: number
 }) {
+  const mount = screenMount()
   const image = usePanel(
     useMemo(() => {
       void epoch
@@ -993,7 +1216,7 @@ function ScreenPanel({
   )
   const bezel = 0.03
   return (
-    <group position={[0.01 + SCREEN_D / 2, 1.32, 1.7]} rotation={[0, Math.PI / 2, 0]}>
+    <group position={[mount.x, mount.y, mount.z]} rotation={[0, mount.rotY, 0]}>
       <mesh>
         <boxGeometry args={[SCREEN_W + bezel, SCREEN_H + bezel, SCREEN_D]} />
         <meshStandardMaterial color="#ebe6de" roughness={0.96} metalness={0} />
@@ -1006,7 +1229,7 @@ function ScreenPanel({
   )
 }
 
-function RoomShell({
+export function RoomShell({
   wall,
   floor,
   ceil,
@@ -1052,7 +1275,7 @@ function RoomShell({
   )
 }
 
-function RoomLights() {
+export function RoomLights() {
   const wash = useRef<DirectionalLight>(null)
   const washAt = useRef<Object3D>(null)
   const bounce = useRef<DirectionalLight>(null)
@@ -1080,61 +1303,40 @@ function RoomLights() {
   )
 }
 
+function BaseDecal({ x, z, w, d }: { x: number; z: number; w: number; d: number }) {
+  const map = useMemo(() => makeDecalMap(), [])
+  useEffect(() => () => map.dispose(), [map])
+  return (
+    <mesh rotation={[-Math.PI / 2, 0, 0]} position={[x, PLINTH_H + 0.0015, z]}>
+      <planeGeometry args={[w, d]} />
+      <meshBasicMaterial map={map} transparent depthWrite={false} toneMapped={false} />
+    </mesh>
+  )
+}
+
 function Room(props: ShowroomProps & { epoch: number }) {
   const closeup = props.zone === 'closeup'
-  const wall = useMemo(
-    () => new MeshStandardMaterial({ color: '#f3f1ec', roughness: 0.93, metalness: 0 }),
-    [],
-  )
-  const floor = useMemo(
-    () => new MeshStandardMaterial({ color: '#d5cfc3', roughness: 1, metalness: 0 }),
-    [],
-  )
-  const ceil = useMemo(
-    () => new MeshStandardMaterial({ color: '#f3f1ec', roughness: 1, metalness: 0, emissive: '#000000' }),
-    [],
-  )
   const plinth = useMemo(
     () => new MeshStandardMaterial({ color: '#ebe6de', roughness: 0.97, metalness: 0 }),
     [],
   )
-  const ghost = useMemo(
-    () =>
-      new MeshStandardMaterial({
-        transparent: true,
-        opacity: 0,
-        depthWrite: false,
-        colorWrite: false,
-        side: DoubleSide,
-      }),
-    [],
-  )
-  useEffect(
-    () => () => {
-      wall.dispose()
-      floor.dispose()
-      ceil.dispose()
-      plinth.dispose()
-      ghost.dispose()
-    },
-    [wall, floor, ceil, plinth, ghost],
-  )
-  const cx = (ROOM.x0 + ROOM.x1) / 2
+  useEffect(() => () => plinth.dispose(), [plinth])
+  const spots = plinths()
+  const j03 = spots[0]
+  const j02 = spots[1]
+  const cards = cardMounts()
+  const post = guidePost()
   return (
     <group>
-      <group name="room-shell">
-        <RoomShell wall={wall} floor={floor} ceil={ceil} />
-        <mesh position={[cx, ROOM.h / 2, ROOM.z1]} material={ghost}>
-          <planeGeometry args={[ROOM.x1 - ROOM.x0, ROOM.h]} />
-        </mesh>
-      </group>
-      <mesh position={[J03.x, PLINTH_H / 2, J03.z]} material={plinth}>
-        <boxGeometry args={[PLINTH_S, PLINTH_H, PLINTH_S]} />
-      </mesh>
-      <mesh position={[J02.x, PLINTH_H / 2, J02.z]} material={plinth}>
-        <boxGeometry args={[PLINTH_S, PLINTH_H, PLINTH_S]} />
-      </mesh>
-      <group position={[J03.x, PLINTH_H, J03.z]}>
+      {spots.map((spot) => (
+        <group key={spot.sku}>
+          <mesh position={[spot.x, PLINTH_H / 2, spot.z]} material={plinth} receiveShadow userData={{ measure: spot.sku === 'J03-01' ? 'P03' : 'P02' }}>
+            <boxGeometry args={[PLINTH_S, PLINTH_H, PLINTH_S]} />
+          </mesh>
+          <BaseDecal x={spot.x} z={spot.z} w={spot.sku === 'J03-01' ? 0.24 : 0.34} d={spot.sku === 'J03-01' ? 0.24 : 0.3} />
+        </group>
+      ))}
+      <group position={[j03.x, PLINTH_H, j03.z]} userData={{ measure: 'J03' }}>
         <Tray
           selected={props.sku === 'J03-01'}
           closeup={closeup && props.sku === 'J03-01'}
@@ -1143,12 +1345,15 @@ function Room(props: ShowroomProps & { epoch: number }) {
           part={props.part}
           sizeMarks={props.sizeMarks && closeup && props.sku === 'J03-01'}
           rimOrbit={props.rimOrbit && closeup && props.sku === 'J03-01'}
-          onOpen={() => props.onOpenSku('J03-01')}
+          onOpen={() => {
+            if (props.approach.j03) props.onOpenSku('J03-01')
+          }}
           onPickPart={props.onPickPart}
           onRimOrbitDone={props.onRimOrbitDone}
+          approach={props.approach.j03}
         />
       </group>
-      <group position={[J02.x, PLINTH_H, J02.z]}>
+      <group position={[j02.x, PLINTH_H, j02.z]}>
         <Stand
           selected={props.sku === 'J02-01'}
           closeup={closeup && props.sku === 'J02-01'}
@@ -1157,72 +1362,120 @@ function Room(props: ShowroomProps & { epoch: number }) {
           part={props.part}
           clampNotes={props.clampNotes && closeup && props.sku === 'J02-01'}
           pose={props.pose}
-          onOpen={() => props.onOpenSku('J02-01')}
+          onOpen={() => {
+            if (props.approach.j02) props.onOpenSku('J02-01')
+          }}
           onPickPart={props.onPickPart}
+          approach={props.approach.j02}
         />
       </group>
-      <FactCard
-        sku="J03-01"
-        lang={props.lang}
-        epoch={props.epoch}
-        selected={props.sku === 'J03-01'}
-        position={[J03.x, 1.32, 0.018]}
-        onOpen={() => props.onOpenSku('J03-01')}
-      />
-      <FactCard
-        sku="J02-01"
-        lang={props.lang}
-        epoch={props.epoch}
-        selected={props.sku === 'J02-01'}
-        position={[J02.x, 1.32, 0.018]}
-        onOpen={() => props.onOpenSku('J02-01')}
-      />
+      {cards.map((card) => (
+        <FactCard
+          key={card.sku}
+          sku={card.sku ?? 'J03-01'}
+          lang={props.lang}
+          epoch={props.epoch}
+          selected={props.sku === card.sku}
+          position={[card.x, card.y, card.z]}
+          rotation={[0, card.rotY, 0]}
+          onOpen={() => {
+            if (card.sku) props.onOpenSku(card.sku)
+          }}
+        />
+      ))}
       <ScreenPanel mode={props.screen} lang={props.lang} epoch={props.epoch} />
-      <group position={[GUIDE.x, 0, GUIDE.z]}>
+      <group position={[post.x, 0, post.z]}>
         <mesh position={[0, POST_H / 2, 0]} material={plinth}>
           <boxGeometry args={[0.045, POST_H, 0.045]} />
         </mesh>
-        <group position={[0, POST_H + 0.03, 0]}>
-          <OutlineHotspot
-            radius={0.04}
-            selected={props.zone === 'guide'}
-            onActivate={props.onGuide}
-            lang={props.lang}
-            epoch={props.epoch}
-          />
-        </group>
       </group>
     </group>
   )
 }
 
+function ObjectMask() {
+  const scene = useThree((state) => state.scene)
+  const applied = useRef(false)
+  useFrame(() => {
+    if (new URLSearchParams(window.location.search).get('mask') !== '1') return
+    scene.background = new Color('#000000')
+    if (applied.current) return
+    const keep = new Set<Object3D>()
+    scene.traverse((obj) => {
+      const id = obj.userData.measure as string | undefined
+      if (id === 'J02' || id === 'J03' || id === 'P02' || id === 'P03' || id === 'J02F') obj.traverse((child) => keep.add(child))
+    })
+    if (keep.size === 0) return
+    applied.current = true
+    const blank = () => new MeshBasicMaterial({ transparent: true, opacity: 0, toneMapped: false, depthWrite: false })
+    const flat = (color: string) => new MeshBasicMaterial({ color, toneMapped: false, side: FrontSide })
+    scene.traverse((obj) => {
+      const mesh = obj as Mesh
+      if (!mesh.isMesh) return
+      if (!keep.has(mesh)) {
+        mesh.visible = false
+        return
+      }
+      let id = ''
+      let cursor: Object3D | null = mesh
+      while (cursor) {
+        if (typeof cursor.userData.measure === 'string') {
+          id = cursor.userData.measure
+          break
+        }
+        cursor = cursor.parent
+      }
+      if (id === 'J02F') {
+        mesh.material = [blank(), blank(), blank(), blank(), flat('#ffd000'), blank()]
+        return
+      }
+      if (id === 'P02' || id === 'P03') {
+        const color = id === 'P02' ? '#2a4aff' : '#2ad4ff'
+        mesh.material = [blank(), blank(), flat(color), blank(), blank(), blank()]
+        return
+      }
+      mesh.material = flat(id === 'J03' ? '#2aff4a' : '#ff2a6a')
+      void (mesh.material as Material)
+    })
+  })
+  return null
+}
+
 function configureRenderer(gl: WebGLRenderer): void {
   gl.toneMapping = LinearToneMapping
   gl.toneMappingExposure = 1.46
+  gl.shadowMap.enabled = true
+  gl.shadowMap.type = PCFSoftShadowMap
 }
 
 export default function Showroom(props: ShowroomProps) {
   const epoch = useFontEpoch()
   const controlsRef = useRef<CameraControlsImpl>(null)
   const cameraKey = `${props.zone}:${props.zone === 'closeup' ? (props.sku ?? '') : ''}:${props.frameNonce}`
-  const overview = cameraGoal('overview', null)
+  const start = props.spawn.pose
   return (
     <Canvas
       className="webgl"
       dpr={[1, 1.25]}
-      camera={{ fov: 54, near: 0.06, far: 28, position: overview.pos }}
+      camera={{ fov: 50, near: 0.06, far: 80, position: [start.x, start.y, start.z] }}
       gl={{ antialias: true, powerPreference: 'high-performance' }}
       onCreated={({ gl, camera }) => {
         configureRenderer(gl)
-        camera.lookAt(overview.target[0], overview.target[1], overview.target[2])
+        camera.rotation.order = 'YXZ'
+        camera.rotation.set(start.pitch, -start.yaw, 0)
         requestAnimationFrame(() => props.onReady())
       }}
     >
       <color attach="background" args={['#e8e5e0']} />
-      <RoomLights />
-      <CameraRig cameraKey={cameraKey} onReady={props.onReady} controlsRef={controlsRef} />
+      <HallLights room={props.lightRoom} />
+      <Hall />
+      <ObjectMask />
+      {props.mode === 'closeup' ? (
+        <CameraRig cameraKey={cameraKey} onReady={props.onReady} controlsRef={controlsRef} />
+      ) : null}
+      {props.mode === 'plan' ? <PlanView active onPick={props.onPickRoom} /> : null}
+      <Walker active={props.mode === 'walk'} spawn={props.spawn} padRef={props.padRef} onSample={props.onPose} />
       <Room {...props} epoch={epoch} />
-      <Confine controlsRef={controlsRef} />
     </Canvas>
   )
 }
